@@ -3,9 +3,21 @@ from datetime import datetime, timedelta, time
 from dateutil import tz
 import pandas as pd
 
+# Wetter + Geocode (offline)
+from providers.weather import open_meteo_hourly, clothing_advice
+from providers.geocode import latlon_for_location
+
 from auth import get_calendar_service
 from gcal import list_events, patch_event_time, insert_event
-from optimizer_pandas import build_df, optimize_with_focus
+
+# Versuche 'optimize_with_focus' zu importieren; wenn nicht vorhanden, nutzen wir Travel-Fallback.
+try:
+    from optimizer_pandas import build_df, optimize_with_focus, add_travel_blocks_for_day
+    HAS_OPTIMIZER = True
+except ImportError:
+    from optimizer_pandas import build_df, add_travel_blocks_for_day
+    HAS_OPTIMIZER = False
+
 from rules import Weights, WorkSchedule, FocusBlockConfig
 
 TZ = tz.gettz("Europe/Vienna")
@@ -15,13 +27,15 @@ st.title("🗓️ Kalender Optimierer – pandas + Focus Blöcke")
 
 # --------- Seiteneinstellungen
 sandbox = st.checkbox("Sandbox-Modus (nur Simulation, keine Änderungen schreiben)", value=True)
-colz = st.columns(3)
+colz = st.columns(4)
 with colz[0]:
     start_date = st.date_input("Start", datetime.now(TZ).date())
 with colz[1]:
     days = st.number_input("Zeitraum (Tage)", min_value=1, max_value=30, value=7)
 with colz[2]:
     calendar_id = st.text_input("Calendar ID", "primary")
+with colz[3]:
+    travel_mode = st.selectbox("Reisemodus", ["driving", "walking", "bicycling", "transit"], index=0)
 
 # Arbeitszeiten
 st.subheader("Arbeitszeiten")
@@ -99,7 +113,7 @@ if not sandbox:
         st.success("Verbunden.")
 service = st.session_state.get("service") if not sandbox else None
 
-# Events laden (oder Dummy bei Sandbox ohne Verbindung?)
+# Events laden
 t_min = datetime.combine(start_date, time(0,0), tzinfo=TZ)
 t_max = t_min + timedelta(days=int(days))
 
@@ -109,16 +123,17 @@ if sandbox and not service:
     if demo:
         # Kleine Demo-Events
         data = [
-            dict(id="e1", summary="Team Weekly", start=t_min.replace(hour=10), end=t_min.replace(hour=11), attendees=5),
-            dict(id="e2", summary="Fokus Coding", start=t_min.replace(hour=13), end=t_min.replace(hour=14), attendees=0),
-            dict(id="e3", summary="Kunde Review", start=(t_min+timedelta(days=1)).replace(hour=11), end=(t_min+timedelta(days=1)).replace(hour=12), attendees=3),
-            dict(id="e4", summary="1:1", start=(t_min+timedelta(days=2)).replace(hour=15), end=(t_min+timedelta(days=2)).replace(hour=16), attendees=2),
+            dict(id="e1", summary="Team Weekly", start=t_min.replace(hour=10), end=t_min.replace(hour=11), attendees=5, location="Stephansplatz 1, Wien"),
+            dict(id="e2", summary="Fokus Coding", start=t_min.replace(hour=13), end=t_min.replace(hour=14), attendees=0, location="Mariahilfer Straße 10, Wien"),
+            dict(id="e3", summary="Kunde Review", start=(t_min+timedelta(days=1)).replace(hour=11), end=(t_min+timedelta(days=1)).replace(hour=12), attendees=3, location="Praterstraße 15, Wien"),
+            dict(id="e4", summary="1:1", start=(t_min+timedelta(days=2)).replace(hour=15), end=(t_min+timedelta(days=2)).replace(hour=16), attendees=2, location="Seestadt Aspern, Wien"),
         ]
         df = pd.DataFrame([{
             "id": d["id"], "summary": d["summary"],
-            "start": d["start"], "end": d["end"],
+            "start": pd.to_datetime(d["start"]), "end": pd.to_datetime(d["end"]),
             "duration_min": int((d["end"]-d["start"]).total_seconds()//60),
-            "attendees": d["attendees"], "all_day": False, "status": "", "raw": {}
+            "attendees": d["attendees"], "all_day": False, "status": "",
+            "raw": d
         } for d in data])
         df["day"] = df["start"].dt.date
         df["keywords"] = df["summary"].str.lower()
@@ -128,30 +143,182 @@ else:
     if not service:
         st.stop()
     items = list_events(service, t_min, t_max, calendar_id=calendar_id)
-    df = build_df(items)
+    df = build_df(items)  # erwartet list[dict] -> DataFrame mit start, end, raw,...
 
 st.write(f"Geladene Termine: **{len(df)}**")
 st.dataframe(df[["summary","start","end","duration_min","attendees"]], use_container_width=True)
 
-# Vorschläge berechnen
+# ----------------- Wetter & Outfit-Tipp -----------------
+st.subheader("Wetter & Outfit-Tipp")
+col_w1, col_w2 = st.columns([2, 1])
+with col_w1:
+    weather_loc = st.text_input("Ort (Adresse oder 'lat,lon')", "Wien")
+with col_w2:
+    use_first_event_loc = st.checkbox("Ort aus erstem Termin heute übernehmen", value=False)
+
+if use_first_event_loc:
+    loc_from_event = None
+    if not df.empty:
+        today = datetime.now(TZ).date()
+        today_df = df[df["start"].dt.date == today]
+        cand = today_df if not today_df.empty else df
+        for row in cand.sort_values("start").itertuples(index=False):
+            raw = row.raw if isinstance(row.raw, dict) else {}
+            loc_from_event = raw.get("location")
+            if loc_from_event:
+                break
+    if loc_from_event:
+        weather_loc = loc_from_event
+        st.info(f"Ort übernommen: {weather_loc}")
+    else:
+        st.warning("Kein Ort in den Terminen gefunden – Eingabefeld wird verwendet.")
+
+if st.button("Wetter laden"):
+    ll = latlon_for_location(weather_loc)
+    if not ll:
+        st.error("Ort konnte nicht geokodiert werden. Bitte Adresse oder 'lat,lon' eingeben.")
+    else:
+        lat, lon = ll
+        data = open_meteo_hourly(lat, lon)  # offline-Stub
+        hourly = data.get("hourly", {})
+        temps = hourly.get("temperature_2m", [])
+        precs = hourly.get("precipitation", [])
+        winds = hourly.get("wind_speed_10m", [])
+        if not temps or not precs or not winds:
+            st.warning("Keine Wetterdaten verfügbar.")
+        else:
+            window = 6  # nächste 6 Stunden zusammenfassen
+            n = min(window, len(temps), len(precs), len(winds))
+            t_mean = sum(temps[:n]) / n
+            p_max = max(precs[:n])
+            w_mean = sum(winds[:n]) / n
+            tip = clothing_advice(t_mean, p_max, w_mean)
+            st.success(f"{tip}  –  Ø {t_mean:.1f}°C, max {p_max:.1f} mm/h, Ø Wind {w_mean:.1f} m/s")
+
+            # Tabelle der nächsten 12h
+            hours_show = min(12, len(temps), len(precs), len(winds))
+            wdf = pd.DataFrame({
+                "Stunde +": list(range(hours_show)),
+                "Temp (°C)": [round(x, 1) for x in temps[:hours_show]],
+                "Niederschlag (mm/h)": [round(x, 2) for x in precs[:hours_show]],
+                "Wind (m/s)": [round(x, 1) for x in winds[:hours_show]],
+            })
+            st.dataframe(wdf, use_container_width=True)
+
+# ----------------- Verkehrs-Hinweis (Rushhour) -----------------
+st.subheader("Verkehr & Puffer-Hinweis")
+def rushhour_note(tmin: datetime, tmax: datetime, mode: str) -> str:
+    """Einfache Rushhour-Erkennung im Zeitraum: 08–10 & 16–18 (lokale Zeit)."""
+    if mode not in ("driving", "transit"):
+        return "Für Fuß- oder Radwege keine besonderen Verzögerungen erwartet."
+    hours = set()
+    cur = tmin
+    while cur <= tmax:
+        h = cur.hour
+        if 8 <= h < 10 or 16 <= h < 18:
+            hours.add(h)
+        cur += timedelta(hours=1)
+    if hours:
+        return "Heute voraussichtlich mehr Verkehr zu den Stoßzeiten (08–10 & 16–18). Es wurde zusätzlicher Weg-Puffer eingeplant."
+    return "Keine ausgeprägten Stoßzeiten im gewählten Zeitraum. Standard-Puffer wird genutzt."
+
+st.info(rushhour_note(t_min, t_max, travel_mode))
+
+# ----------------- Optimierung / Vorschläge -----------------
+def _fallback_travel_only(df_in: pd.DataFrame) -> dict:
+    """Fallback, falls kein 'optimize_with_focus' vorhanden ist:
+       - Pro Tag Travel-Blöcke zwischen aufeinanderfolgenden Terminen
+       - Vorschau = Original + Travel, sortiert
+    """
+    creates: list[dict] = []
+    for _, day_df in df_in.groupby(df_in["start"].dt.date, sort=True):
+        tb = add_travel_blocks_for_day(day_df, travel_mode=travel_mode, leave_buffer_min=int(buffer_min))
+        creates.extend(tb)
+
+    # Vorschau zusammenbauen
+    prev_rows = []
+    # Original
+    for row in df_in.itertuples(index=False):
+        prev_rows.append({
+            "summary": row.summary,
+            "start": pd.to_datetime(row.start),
+            "end": pd.to_datetime(row.end),
+            "duration_min": int((row.end - row.start).total_seconds()//60),
+            "attendees": int(row.attendees or 0),
+            "locked": False,
+            "score": 0,
+            "id": getattr(row, "id", None)
+        })
+    # Travel
+    for c in creates:
+        prev_rows.append({
+            "summary": c["summary"],
+            "start": pd.to_datetime(c["start"]),
+            "end": pd.to_datetime(c["end"]),
+            "duration_min": int(c["duration_min"]),
+            "attendees": 0,
+            "locked": True,
+            "score": 9999,
+            "id": None
+        })
+    preview_df = pd.DataFrame(prev_rows)
+    if not preview_df.empty:
+        preview_df = preview_df.sort_values("start").reset_index(drop=True)
+
+    return {
+        "preview_df": preview_df,
+        "moves": [],     # keine Verschiebungen im Fallback
+        "create": creates
+    }
+
 if st.button("Optimierung vorschlagen"):
-    result = optimize_with_focus(
-        df=df,
-        weights=weights,
-        schedule=schedule,
-        keywords=keywords,
-        focus_blocks=focus_blocks,
-        move_low_priority=mv,
-        move_within_day=mv_day,
-        buffer_min=int(buffer_min),
-    )
-    st.session_state["opt_result"] = result
+    if HAS_OPTIMIZER:
+        try:
+            result = optimize_with_focus(  # type: ignore
+                events=df["raw"].apply(lambda r: r if isinstance(r, dict) else {}).tolist(),
+                travel_mode=travel_mode,
+                leave_buffer_min=int(buffer_min)
+            )
+            # Falls optimize_with_focus ein fertiges Dict liefert:
+            if isinstance(result, dict) and "preview_df" in result:
+                st.session_state["opt_result"] = result
+            else:
+                # result ist vermutlich list[dict] mit Travel-Blöcken -> Vorschau bauen
+                prev = []
+                for row in df.itertuples(index=False):
+                    prev.append({
+                        "summary": row.summary,
+                        "start": pd.to_datetime(row.start),
+                        "end": pd.to_datetime(row.end),
+                        "duration_min": int((row.end - row.start).total_seconds()//60),
+                        "attendees": int(row.attendees or 0),
+                        "locked": False,
+                        "score": 0,
+                        "id": getattr(row, "id", None)
+                    })
+                for c in (result or []):
+                    prev.append({
+                        "summary": c["summary"],
+                        "start": pd.to_datetime(c["start"]),
+                        "end": pd.to_datetime(c["end"]),
+                        "duration_min": int(c["duration_min"]),
+                        "attendees": 0,
+                        "locked": True,
+                        "score": 9999,
+                        "id": None
+                    })
+                preview_df = pd.DataFrame(prev).sort_values("start") if prev else pd.DataFrame()
+                st.session_state["opt_result"] = {"preview_df": preview_df, "moves": [], "create": result or []}
+        except TypeError:
+            st.session_state["opt_result"] = _fallback_travel_only(df)
+    else:
+        st.session_state["opt_result"] = _fallback_travel_only(df)
 
 res = st.session_state.get("opt_result")
 if res:
     st.subheader("Vorschau (Plan)")
     prev = res["preview_df"]
-    if not prev.empty:
+    if isinstance(prev, pd.DataFrame) and not prev.empty:
         prev_show = prev.copy()
         prev_show["start"] = prev_show["start"].dt.strftime("%Y-%m-%d %H:%M")
         prev_show["end"] = prev_show["end"].dt.strftime("%Y-%m-%d %H:%M")
@@ -160,7 +327,7 @@ if res:
         st.info("Keine Änderungen/Vorschläge.")
 
     st.subheader("Verschiebungen")
-    moves = res["moves"]
+    moves = res.get("moves", [])
     if moves:
         mdf = pd.DataFrame([{
             "summary": m["summary"],
@@ -174,13 +341,13 @@ if res:
         st.write("Keine Verschiebungen nötig.")
 
     st.subheader("Neue Focus-Blöcke")
-    creates = res["create"]
+    creates = res.get("create", [])
     if creates:
         cdf = pd.DataFrame([{
             "summary": c["summary"],
-            "start": c["start"].strftime("%Y-%m-%d %H:%M"),
-            "end": c["end"].strftime("%Y-%m-%d %H:%M"),
-            "color_id": c["color_id"]
+            "start": (c["start"].strftime("%Y-%m-%d %H:%M") if hasattr(c["start"], "strftime") else pd.to_datetime(c["start"]).strftime("%Y-%m-%d %H:%M")),
+            "end": (c["end"].strftime("%Y-%m-%d %H:%M") if hasattr(c["end"], "strftime") else pd.to_datetime(c["end"]).strftime("%Y-%m-%d %H:%M")),
+            "color_id": c.get("color_id", "")
         } for c in creates])
         st.dataframe(cdf, use_container_width=True)
     else:
@@ -193,7 +360,7 @@ if res:
                 patch_event_time(st.session_state["service"], m["id"], m["new_start"], m["new_end"], calendar_id=calendar_id)
             # 2) Focus-Blöcke erzeugen
             for c in creates:
-                insert_event(st.session_state["service"], c["summary"], c["start"], c["end"], calendar_id=calendar_id, color_id=c["color_id"])
+                insert_event(st.session_state["service"], c["summary"], c["start"], c["end"], calendar_id=calendar_id, color_id=c.get("color_id"))
             st.success("Änderungen angewendet.")
     else:
         st.info("Sandbox aktiv – keine Schreibzugriffe.")
